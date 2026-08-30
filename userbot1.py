@@ -1,0 +1,251 @@
+import asyncio
+import re
+from datetime import datetime
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+from telethon.errors import FloodWaitError
+
+# Import credentials and settings from configuser1.py
+import configuser1 as cfg
+
+PROCESSED_LINKS = set()
+TASK_QUEUE = asyncio.Queue()
+
+# Initialize Telethon client
+client = TelegramClient(
+    StringSession(cfg.SESSION_STRING),
+    cfg.API_ID,
+    cfg.API_HASH,
+    auto_reconnect=True,
+    connection_retries=10
+)
+
+
+async def log_msg(text):
+    """
+    Prints status to terminal, and forwards status log to DEBUG_CHANNEL_ID
+    if DEBUG_MODE is set to True in configuser1.py.
+    """
+    print(text)
+    
+    if getattr(cfg, 'DEBUG_MODE', False) and getattr(cfg, 'DEBUG_CHANNEL_ID', None):
+        try:
+            formatted_text = f"<code>{text}</code>"
+            await client.send_message(
+                entity=cfg.DEBUG_CHANNEL_ID,
+                message=formatted_text,
+                parse_mode='html'
+            )
+        except Exception as e:
+            print(f"[⚠️ DEBUG LOG ERROR] Failed to send log to debug channel: {e}")
+
+
+def generate_custom_caption(bot_text):
+    if not bot_text:
+        return "<b>BiggBoss Agnipariksha S02</b>"
+
+    ep_match = re.search(r'E(\d+)', bot_text, re.IGNORECASE)
+    episode = f"E{ep_match.group(1)}" if ep_match else ""
+
+    quality_match = re.search(r'(\d{3,4}p)', bot_text, re.IGNORECASE)
+    quality = quality_match.group(1) if quality_match else ""
+
+    caption_parts = ["BiggBoss", "Agnipariksha", f"S02{episode}".strip(), "Agnipariksha", quality]
+    final_caption = " ".join(filter(None, caption_parts))
+    
+    return f"<b>{final_caption}</b>"
+
+
+async def process_video_conversion(link_url):
+    await log_msg(f"\n  [🚀 WORKER START] Processing link: {link_url}")
+
+    for attempt in range(1, cfg.MAX_RETRIES + 1):
+        await log_msg(f"  [🔄 ATTEMPT {attempt}/{cfg.MAX_RETRIES}] Starting conversion workflow...")
+
+        try:
+            await log_msg(f"  [⏳ DELAY] Waiting {cfg.DELAY_BETWEEN_TASKS} seconds before sending to bot...")
+            await asyncio.sleep(cfg.DELAY_BETWEEN_TASKS)
+
+            async with client.conversation(cfg.CONVERTER_BOT, timeout=600) as conv:
+                await log_msg(f"  [✉️ SENDING TO BOT] Forwarding link '{link_url}' to {cfg.CONVERTER_BOT}...")
+                await conv.send_message(link_url)
+
+                await asyncio.sleep(2)
+
+                await log_msg(f"  [📥 BOT RESPONSE] Waiting for initial options from {cfg.CONVERTER_BOT}...")
+                bot_reply = await conv.get_response()
+
+                if bot_reply.buttons:
+                    button_info = f"  [🔘 BUTTONS DETECTED] Total rows: {len(bot_reply.buttons)}\n"
+                    for row_idx, row in enumerate(bot_reply.buttons):
+                        row_labels = [btn.text for btn in row]
+                        button_info += f"     Row {row_idx + 1}: {row_labels}\n"
+                    
+                    selected_button = bot_reply.buttons[0][1]
+                    button_info += f"  [👉 CLICKING BUTTON] Selecting Row 1, Col 2: '{selected_button.text}'..."
+                    await log_msg(button_info)
+                    
+                    await bot_reply.click(0, 1)
+                else:
+                    await log_msg("  [ℹ️ NO BUTTONS] Bot replied without inline buttons.")
+
+                await log_msg("  [⏳ PROCESSING] Waiting for bot to download and upload video...")
+                video_response = None
+                max_status_checks = 35
+                bot_failed = False
+                
+                for check in range(max_status_checks):
+                    response = await conv.get_response()
+                    
+                    if response.media:
+                        await log_msg("  [🎥 MEDIA RECEIVED] Video file received successfully!")
+                        video_response = response
+                        break
+                    else:
+                        status_text = response.text.strip() if response.text else "[No text status]"
+                        await log_msg(f"  [🔄 BOT STATUS UPDATE #{check + 1}]: {status_text}")
+
+                        failure_keywords = ["process cancelled", "cancelled", "task failed", "failed", "error occurred"]
+                        if any(keyword in status_text.lower() for keyword in failure_keywords):
+                            await log_msg(f"  [⚠️ CANCELLATION DETECTED] Bot status indicates task failure: '{status_text}'")
+                            bot_failed = True
+                            break
+
+                if bot_failed:
+                    await log_msg(f"  [❌ TASK FAILED ON ATTEMPT {attempt}] Retrying in 5 seconds...\n")
+                    await asyncio.sleep(5)
+                    continue
+
+                if video_response and video_response.media:
+                    raw_bot_text = video_response.text or ""
+                    await log_msg(f"  [📝 RAW BOT CAPTION]: '{raw_bot_text}'")
+
+                    custom_caption = generate_custom_caption(raw_bot_text)
+                    await log_msg(f"  [🎨 CAPTION CREATED]: '{custom_caption}'")
+
+                    await log_msg(f"  [📤 FORWARDING] Uploading video to target channel ID: {cfg.TARGET_CHANNEL_ID}...")
+                    await asyncio.sleep(3)
+
+                    await client.send_file(
+                        entity=cfg.TARGET_CHANNEL_ID,
+                        file=video_response.media,
+                        caption=custom_caption,
+                        parse_mode='html'
+                    )
+                    await log_msg("  [✅ SUCCESS] Video successfully posted to destination channel!\n")
+                    return
+
+                else:
+                    await log_msg(f"  [❌ TIMED OUT / NO MEDIA ON ATTEMPT {attempt}] Retrying...\n")
+
+        except FloodWaitError as e:
+            await log_msg(f"  [⛔ FLOOD WAIT] Telegram rate limit hit. Pausing for {e.seconds} seconds...\n")
+            await asyncio.sleep(e.seconds)
+        except Exception as e:
+            await log_msg(f"  [💥 ERROR ON ATTEMPT {attempt}]: {e}\n")
+            await asyncio.sleep(5)
+
+    await log_msg(f"  [⛔ GAVE UP] Task failed after {cfg.MAX_RETRIES} attempts for link: {link_url}\n")
+
+
+async def queue_worker():
+    while True:
+        link_url = await TASK_QUEUE.get()
+        await log_msg(f"\n[📦 QUEUE STATUS] Processing item. Remaining in queue: {TASK_QUEUE.qsize()}")
+        await process_video_conversion(link_url)
+        TASK_QUEUE.task_done()
+        await log_msg(f"[📦 QUEUE STATUS] Finished task. Remaining in queue: {TASK_QUEUE.qsize()}\n")
+
+
+# ==========================================
+# 1. COMMAND LISTENER: /status in Debug Channel
+# ==========================================
+@client.on(events.NewMessage(chats=cfg.DEBUG_CHANNEL_ID, pattern=r'^/status$'))
+async def status_command_handler(event):
+    status_text = (
+        "<b>Working fine userbot1</b>\n\n"
+        "<code>"
+        "==================================================\n"
+        "  [🤖 USERBOT 1 INITIALIZED] Debug Logging Active\n"
+        f"  [⚙️ RUN MODE]: {cfg.RUN_MODE} ({cfg.START_TIME} to {cfg.END_TIME})\n"
+        f"  [📥 MONITORED CHANNEL ID]: {cfg.PRIVATE_CHANNEL_ID}\n"
+        f"  [📤 DESTINATION CHANNEL ID]: {cfg.TARGET_CHANNEL_ID}\n"
+        f"  [🤖 CONVERTER BOT]: {cfg.CONVERTER_BOT}\n"
+        f"  [🛠️ DEBUG MODE]: {getattr(cfg, 'DEBUG_MODE', False)}\n"
+        f"  [📦 PROCESSED LINKS COUNT]: {len(PROCESSED_LINKS)}\n"
+        f"  [⏳ QUEUED TASKS PENDING]: {TASK_QUEUE.qsize()}\n"
+        "=================================================="
+        "</code>"
+    )
+    await event.reply(status_text, parse_mode='html')
+
+
+# ==========================================
+# 2. AUTOMATIC MEMORY CLEANUP TASK (Runs at 00:31)
+# ==========================================
+async def auto_clear_memory_task():
+    """
+    Clears PROCESSED_LINKS set every night at 00:31 AM
+    to prevent memory buildup during continuous server runs.
+    """
+    while True:
+        now = datetime.now()
+        target_time = now.replace(hour=0, minute=31, second=0, microsecond=0)
+        
+        if now >= target_time:
+            target_time = target_time.replace(day=now.day + 1)
+            
+        seconds_until_cleanup = (target_time - datetime.now()).total_seconds()
+        await asyncio.sleep(seconds_until_cleanup)
+
+        cleared_count = len(PROCESSED_LINKS)
+        PROCESSED_LINKS.clear()
+        await log_msg(f"[🧹 MEMORY CLEANUP] Automatically cleared {cleared_count} processed links at 00:31 AM.")
+
+
+# ==========================================
+# 3. PRIVATE CHANNEL LINK MONITORING
+# ==========================================
+@client.on(events.NewMessage(chats=cfg.PRIVATE_CHANNEL_ID, incoming=True, outgoing=True))
+async def channel_message_handler(event):
+    message_text = event.message.text or ""
+
+    if cfg.RUN_MODE == 'TIMED':
+        current_time = datetime.now().strftime("%H:%M")
+        if not (cfg.START_TIME <= current_time <= cfg.END_TIME):
+            return
+
+    links = re.findall(r'https?://[^\s]+', message_text)
+    
+    for link_url in links:
+        if link_url in PROCESSED_LINKS:
+            await log_msg(f"[⚠️ SPAM GUARD] Link already processed/queued. Skipping: {link_url}")
+            continue
+
+        PROCESSED_LINKS.add(link_url)
+        await TASK_QUEUE.put(link_url)
+        await log_msg(f"[📌 TASK QUEUED] Added link to queue: {link_url} | Total pending: {TASK_QUEUE.qsize()}")
+
+
+async def main():
+    await client.start()
+
+    init_summary = (
+        "==================================================\n"
+        "  [🤖 USERBOT 1 INITIALIZED] Auto-Retry & Queue Processing Ready\n"
+        f"  [⚙️ RUN MODE]: {cfg.RUN_MODE}\n"
+        f"  [📥 MONITORED CHANNEL ID]: {cfg.PRIVATE_CHANNEL_ID}\n"
+        f"  [📤 DESTINATION CHANNEL ID]: {cfg.TARGET_CHANNEL_ID}\n"
+        f"  [🛠️ DEBUG MODE]: {getattr(cfg, 'DEBUG_MODE', False)}\n"
+        "=================================================="
+    )
+    await log_msg(init_summary)
+
+    # Start background workers
+    asyncio.create_task(queue_worker())
+    asyncio.create_task(auto_clear_memory_task())
+
+    await client.run_until_disconnected()
+
+if __name__ == '__main__':
+    asyncio.run(main())
