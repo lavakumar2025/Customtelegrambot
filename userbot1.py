@@ -1,6 +1,8 @@
+import os
 import asyncio
 import re
 from datetime import datetime
+from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
@@ -19,6 +21,27 @@ client = TelegramClient(
     auto_reconnect=True,
     connection_retries=10
 )
+
+
+# ==========================================
+# 0. RENDER HEALTH CHECK WEB SERVER
+# ==========================================
+async def handle_health_check(request):
+    """Responds with 200 OK to keep Render Web Service alive."""
+    return web.Response(text="Userbot 1 is running healthy!", status=200)
+
+async def start_web_server():
+    """Starts a minimal asynchronous HTTP server for Render's port check."""
+    app = web.Application()
+    app.router.add_get('/', handle_health_check)
+    app.router.add_get('/health', handle_health_check)
+    
+    port = int(os.environ.get("PORT", 8080))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"  [🌐 WEB SERVER] Health check endpoint listening on port {port}")
 
 
 async def log_msg(text):
@@ -228,11 +251,14 @@ async def channel_message_handler(event):
 
 
 async def main():
+    # Start web server to pass Render port binding checks
+    await start_web_server()
+
     await client.start()
 
     init_summary = (
         "==================================================\n"
-        "  [🤖 USERBOT 1 INITIALIZED] Auto-Retry & Queue Processing Ready\n"
+        "  [🤖 USERBOT 1 INITIALIZED] Render Ready\n"
         f"  [⚙️ RUN MODE]: {cfg.RUN_MODE}\n"
         f"  [📥 MONITORED CHANNEL ID]: {cfg.PRIVATE_CHANNEL_ID}\n"
         f"  [📤 DESTINATION CHANNEL ID]: {cfg.TARGET_CHANNEL_ID}\n"
