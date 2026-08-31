@@ -13,6 +13,16 @@ import configuser1 as cfg
 PROCESSED_LINKS = set()
 TASK_QUEUE = asyncio.Queue()
 
+# Cancellation control for active running task
+CURRENT_TASK = None
+CANCEL_REQUESTED = False
+
+
+class TaskCancelledException(Exception):
+    """Custom exception raised when /cancel command is issued."""
+    pass
+
+
 # Initialize Telethon client
 client = TelegramClient(
     StringSession(cfg.SESSION_STRING),
@@ -29,6 +39,7 @@ client = TelegramClient(
 async def handle_health_check(request):
     """Responds with 200 OK to keep Render Web Service alive."""
     return web.Response(text="Userbot 1 is running healthy!", status=200)
+
 
 async def start_web_server():
     """Starts a minimal asynchronous HTTP server for Render's port check."""
@@ -112,30 +123,72 @@ def generate_custom_caption(bot_text):
     return f"<b>{final_caption}</b>"
 
 
+def check_cancellation():
+    """Raises exception immediately if /cancel command was issued."""
+    global CANCEL_REQUESTED
+    if CANCEL_REQUESTED:
+        raise TaskCancelledException("Task manually cancelled via /cancel command.")
+
+
 async def process_video_conversion(link_url):
+    global CANCEL_REQUESTED
     await log_msg(f"\n  [🚀 WORKER START] Processing link: {link_url}")
 
-    for attempt in range(1, cfg.MAX_RETRIES + 1):
-        await log_msg(f"  [🔄 ATTEMPT {attempt}/{cfg.MAX_RETRIES}] Starting conversion workflow...")
+    # Explicit list of fatal errors where retrying will NEVER work
+    FATAL_ERRORS = [
+        "CHANNEL_INVALID",
+        "CHANNEL_PRIVATE",
+        "CHAT_ADMIN_REQUIRED",
+        "USER_IS_BLOCKED",
+        "PEER_ID_INVALID",
+        "INVITE_HASH_EXPIRED"
+    ]
 
+    # Standard bot status failure keywords
+    FAILURE_KEYWORDS = [
+        "process cancelled", 
+        "cancelled", 
+        "task failed", 
+        "failed", 
+        "error occurred",
+        "invalid channel",
+        "channel is invalid"
+    ]
+
+    for attempt in range(1, cfg.MAX_RETRIES + 1):
         try:
+            check_cancellation()
+            await log_msg(f"  [🔄 ATTEMPT {attempt}/{cfg.MAX_RETRIES}] Starting conversion workflow...")
+
             await log_msg(f"  [⏳ DELAY] Waiting {cfg.DELAY_BETWEEN_TASKS} seconds before sending to bot...")
             await asyncio.sleep(cfg.DELAY_BETWEEN_TASKS)
+            check_cancellation()
 
             async with client.conversation(cfg.CONVERTER_BOT, timeout=600) as conv:
                 await log_msg(f"  [✉️ SENDING TO BOT] Forwarding link '{link_url}' to {cfg.CONVERTER_BOT}...")
                 await conv.send_message(link_url)
 
                 await asyncio.sleep(2)
+                check_cancellation()
 
                 await log_msg(f"  [📥 BOT RESPONSE] Waiting for initial options from {cfg.CONVERTER_BOT}...")
                 bot_reply = await conv.get_response()
+                check_cancellation()
+
+                # Check if initial bot reply contains a fatal Telegram/bot error
+                initial_reply_text = (bot_reply.text or "").strip()
+                if any(fatal_err.lower() in initial_reply_text.lower() for fatal_err in FATAL_ERRORS):
+                    await log_msg(
+                        f"  [⛔ FATAL ERROR DETECTED] Telegram/Bot returned invalid channel or target error: "
+                        f"'{initial_reply_text}'. Aborting all retries and moving to next task!\n"
+                    )
+                    return
 
                 if bot_reply.buttons:
                     button_info = f"  [🔘 BUTTONS DETECTED] Total rows: {len(bot_reply.buttons)}\n"
                     for row_idx, row in enumerate(bot_reply.buttons):
                         row_labels = [btn.text for btn in row]
-                        button_info += f"     Row {row_idx + 1}: {row_labels}\n"
+                        button_info += f"      Row {row_idx + 1}: {row_labels}\n"
                     
                     selected_button = bot_reply.buttons[0][1]
                     button_info += f"  [👉 CLICKING BUTTON] Selecting Row 1, Col 2: '{selected_button.text}'..."
@@ -149,8 +202,10 @@ async def process_video_conversion(link_url):
                 video_response = None
                 max_status_checks = 35
                 bot_failed = False
+                fatal_error_hit = False
                 
                 for check in range(max_status_checks):
+                    check_cancellation()
                     response = await conv.get_response()
                     
                     if response.media:
@@ -161,11 +216,23 @@ async def process_video_conversion(link_url):
                         status_text = response.text.strip() if response.text else "[No text status]"
                         await log_msg(f"  [🔄 BOT STATUS UPDATE #{check + 1}]: {status_text}")
 
-                        failure_keywords = ["process cancelled", "cancelled", "task failed", "failed", "error occurred"]
-                        if any(keyword in status_text.lower() for keyword in failure_keywords):
+                        # 1. FATAL TELEGRAM ERROR CHECK
+                        if any(fatal_err.lower() in status_text.lower() for fatal_err in FATAL_ERRORS):
+                            await log_msg(
+                                f"  [⛔ FATAL ERROR DETECTED] Bot reported fatal error: '{status_text}'. "
+                                f"Stopping task immediately and moving to next item!\n"
+                            )
+                            fatal_error_hit = True
+                            break
+
+                        # 2. STANDARD FAILURE KEYWORDS CHECK
+                        if any(keyword in status_text.lower() for keyword in FAILURE_KEYWORDS):
                             await log_msg(f"  [⚠️ CANCELLATION DETECTED] Bot status indicates task failure: '{status_text}'")
                             bot_failed = True
                             break
+
+                if fatal_error_hit:
+                    return  # Stop processing this link completely and advance queue
 
                 if bot_failed:
                     await log_msg(f"  [❌ TASK FAILED ON ATTEMPT {attempt}] Retrying in 5 seconds...\n")
@@ -181,6 +248,7 @@ async def process_video_conversion(link_url):
 
                     await log_msg(f"  [📤 FORWARDING] Uploading video to target channel ID: {cfg.TARGET_CHANNEL_ID}...")
                     await asyncio.sleep(3)
+                    check_cancellation()
 
                     await client.send_file(
                         entity=cfg.TARGET_CHANNEL_ID,
@@ -194,6 +262,10 @@ async def process_video_conversion(link_url):
                 else:
                     await log_msg(f"  [❌ TIMED OUT / NO MEDIA ON ATTEMPT {attempt}] Retrying...\n")
 
+        except TaskCancelledException as e:
+            await log_msg(f"  [🛑 TASK CANCELLED] {e}\n  [⏩ ADVANCING] Moving directly to next queued item.")
+            return
+
         except FloodWaitError as e:
             await log_msg(f"  [⛔ FLOOD WAIT] Telegram rate limit hit. Pausing for {e.seconds} seconds...\n")
             await asyncio.sleep(e.seconds)
@@ -205,19 +277,31 @@ async def process_video_conversion(link_url):
 
 
 async def queue_worker():
+    global CURRENT_TASK, CANCEL_REQUESTED
     while True:
         link_url = await TASK_QUEUE.get()
+        CURRENT_TASK = link_url
+        CANCEL_REQUESTED = False
+
         await log_msg(f"\n[📦 QUEUE STATUS] Processing item. Remaining in queue: {TASK_QUEUE.qsize()}")
-        await process_video_conversion(link_url)
-        TASK_QUEUE.task_done()
-        await log_msg(f"[📦 QUEUE STATUS] Finished task. Remaining in queue: {TASK_QUEUE.qsize()}\n")
+        
+        try:
+            await process_video_conversion(link_url)
+        finally:
+            CURRENT_TASK = None
+            CANCEL_REQUESTED = False
+            TASK_QUEUE.task_done()
+            await log_msg(f"[📦 QUEUE STATUS] Finished task. Remaining in queue: {TASK_QUEUE.qsize()}\n")
 
 
 # ==========================================
-# 1. COMMAND LISTENER: /status in Debug Channel
+# 1. COMMAND LISTENERS: /status & /cancel
 # ==========================================
 @client.on(events.NewMessage(chats=cfg.DEBUG_CHANNEL_ID, pattern=r'^/status$'))
 async def status_command_handler(event):
+    active_item = CURRENT_TASK if CURRENT_TASK else "None (Idle)"
+    cancel_state = "YES" if CANCEL_REQUESTED else "NO"
+    
     status_text = (
         "<b>Working fine userbot1</b>\n\n"
         "<code>"
@@ -228,12 +312,30 @@ async def status_command_handler(event):
         f"  [📤 DESTINATION CHANNEL ID]: {cfg.TARGET_CHANNEL_ID}\n"
         f"  [🤖 CONVERTER BOT]: {cfg.CONVERTER_BOT}\n"
         f"  [🛠️ DEBUG MODE]: {getattr(cfg, 'DEBUG_MODE', False)}\n"
+        f"  [🏃 ACTIVE TASK]: {active_item}\n"
+        f"  [🛑 CANCEL PENDING]: {cancel_state}\n"
         f"  [📦 PROCESSED LINKS COUNT]: {len(PROCESSED_LINKS)}\n"
         f"  [⏳ QUEUED TASKS PENDING]: {TASK_QUEUE.qsize()}\n"
         "=================================================="
         "</code>"
     )
     await event.reply(status_text, parse_mode='html')
+
+
+@client.on(events.NewMessage(chats=cfg.DEBUG_CHANNEL_ID, pattern=r'^/cancel$'))
+async def cancel_command_handler(event):
+    global CANCEL_REQUESTED, CURRENT_TASK
+
+    if not CURRENT_TASK:
+        await event.reply("<code>[ℹ️ CANCEL] No task is currently running. Queue is idle.</code>", parse_mode='html')
+        return
+
+    CANCEL_REQUESTED = True
+    await event.reply(
+        f"<code>[🛑 CANCEL INITIATED] Cancellation requested for active task:\n{CURRENT_TASK}\n"
+        f"Stopping current task and moving to next queued item...</code>",
+        parse_mode='html'
+    )
 
 
 # ==========================================
