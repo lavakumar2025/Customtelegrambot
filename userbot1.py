@@ -1,8 +1,8 @@
 import os
 import asyncio
 import re
-from datetime import datetime
-from aiohttp import web
+from datetime import datetime, timedelta
+from aiohttp import web, ClientSession
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
@@ -24,7 +24,7 @@ client = TelegramClient(
 
 
 # ==========================================
-# 0. RENDER HEALTH CHECK WEB SERVER
+# 0. RENDER HEALTH CHECK WEB SERVER & KEEP ALIVE
 # ==========================================
 async def handle_health_check(request):
     """Responds with 200 OK to keep Render Web Service alive."""
@@ -42,6 +42,30 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     print(f"  [🌐 WEB SERVER] Health check endpoint listening on port {port}")
+
+
+async def self_ping_task():
+    """
+    Pings the app's own URL every 5 minutes to prevent Render from sleeping.
+    Requires RENDER_EXTERNAL_URL environment variable or config setting.
+    """
+    render_url = os.environ.get("RENDER_EXTERNAL_URL") or getattr(cfg, "RENDER_EXTERNAL_URL", None)
+    
+    if not render_url:
+        print("  [⚠️ KEEP ALIVE] RENDER_EXTERNAL_URL not set. Self-ping inactive.")
+        print("  [💡 TIP] Add environment variable RENDER_EXTERNAL_URL=https://your-app.onrender.com")
+        return
+
+    print(f"  [⏰ KEEP ALIVE] Initializing self-ping worker for: {render_url}")
+    
+    async with ClientSession() as session:
+        while True:
+            await asyncio.sleep(300)  # Ping every 5 minutes (300 seconds)
+            try:
+                async with session.get(render_url) as resp:
+                    print(f"  [🏓 KEEP ALIVE PING] Ping sent to {render_url} | Status: {resp.status}")
+            except Exception as e:
+                print(f"  [⚠️ KEEP ALIVE ERROR] Failed to ping URL: {e}")
 
 
 async def log_msg(text):
@@ -215,8 +239,9 @@ async def auto_clear_memory_task():
         now = datetime.now()
         target_time = now.replace(hour=0, minute=31, second=0, microsecond=0)
         
+        # Safe day increment using timedelta (prevents ValueError on month-ends)
         if now >= target_time:
-            target_time = target_time.replace(day=now.day + 1)
+            target_time += timedelta(days=1)
             
         seconds_until_cleanup = (target_time - datetime.now()).total_seconds()
         await asyncio.sleep(seconds_until_cleanup)
@@ -270,6 +295,7 @@ async def main():
     # Start background workers
     asyncio.create_task(queue_worker())
     asyncio.create_task(auto_clear_memory_task())
+    asyncio.create_task(self_ping_task())
 
     await client.run_until_disconnected()
 
