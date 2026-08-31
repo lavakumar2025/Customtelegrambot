@@ -91,13 +91,22 @@ def generate_custom_caption(bot_text):
     if not bot_text:
         return "<b>BiggBoss Agnipariksha S02</b>"
 
+    # Extract episode number (e.g., E01, E12)
     ep_match = re.search(r'E(\d+)', bot_text, re.IGNORECASE)
     episode = f"E{ep_match.group(1)}" if ep_match else ""
 
+    # Extract quality (e.g., 720p, 1080p)
     quality_match = re.search(r'(\d{3,4}p)', bot_text, re.IGNORECASE)
     quality = quality_match.group(1) if quality_match else ""
 
-    caption_parts = ["BiggBoss", "Agnipariksha", f"S02{episode}".strip(), "Agnipariksha", quality]
+    # Extract file format (e.g., mkv, mp4)
+    format_match = re.search(r'\b(mkv|mp4)\b', bot_text, re.IGNORECASE)
+    file_format = format_match.group(1).lower() if format_match else ""
+
+    # Combine quality and format together (e.g., "720p mkv")
+    quality_and_format = f"{quality} {file_format}".strip()
+
+    caption_parts = ["BiggBoss", "Agnipariksha", f"S02{episode}".strip(), "Agnipariksha", quality_and_format]
     final_caption = " ".join(filter(None, caption_parts))
     
     return f"<b>{final_caption}</b>"
