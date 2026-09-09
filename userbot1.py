@@ -109,6 +109,10 @@ def generate_custom_caption(bot_text):
     else:
         season_ep = ""
 
+    # Extract Day information (e.g., Day 0, Day 1, Day 105)
+    day_match = re.search(r'\b(Day\s*\d{1,3})\b', bot_text, re.IGNORECASE)
+    day = day_match.group(1).title() if day_match else ""
+
     # Extract quality (e.g., 720p, 1080p)
     quality_match = re.search(r'(\d{3,4}p)', bot_text, re.IGNORECASE)
     quality = quality_match.group(1) if quality_match else ""
@@ -120,8 +124,8 @@ def generate_custom_caption(bot_text):
     # Combine quality and format (e.g., "1080p mp4")
     quality_and_format = f"{quality} {file_format}".strip()
 
-    # Added "Telugu" into the caption parts array
-    caption_parts = ["Bigg Boss Telugu", season_ep, quality_and_format]
+    # Build final caption array dynamically
+    caption_parts = ["Bigg Boss Telugu", season_ep, day, quality_and_format]
     final_caption = " ".join(filter(None, caption_parts))
     
     return f"<b>{final_caption}</b>"
