@@ -163,6 +163,14 @@ async def process_video_conversion(link_url):
         "channel is invalid"
     ]
 
+    # Keywords that indicate the bot is overloaded/busy
+    OVERLOAD_KEYWORDS = [
+        "bot is overloaded",
+        "process running",
+        "try after a few minutes",
+        "avoid waiting time"
+    ]
+
     for attempt in range(1, cfg.MAX_RETRIES + 1):
         try:
             check_cancellation()
@@ -172,27 +180,51 @@ async def process_video_conversion(link_url):
             await asyncio.sleep(cfg.DELAY_BETWEEN_TASKS)
             check_cancellation()
 
-            async with client.conversation(cfg.CONVERTER_BOT, timeout=600) as conv:
+            async with client.conversation(cfg.CONVERTER_BOT, timeout=1200) as conv:
                 await log_msg(f"  [✉️ SENDING TO BOT] Forwarding link '{link_url}' to {cfg.CONVERTER_BOT}...")
                 await conv.send_message(link_url)
 
-                await asyncio.sleep(2)
-                check_cancellation()
+                bot_reply = None
+                overload_attempts = 0
 
-                await log_msg(f"  [📥 BOT RESPONSE] Waiting for initial options from {cfg.CONVERTER_BOT}...")
-                bot_reply = await conv.get_response()
-                check_cancellation()
+                # LOOP UNTIL BOT STOPS BEING OVERLOADED AND GIVES BUTTONS
+                while True:
+                    check_cancellation()
+                    await asyncio.sleep(2)
+                    
+                    await log_msg(f"  [📥 BOT RESPONSE] Waiting for response from {cfg.CONVERTER_BOT}...")
+                    bot_reply = await conv.get_response()
+                    check_cancellation()
 
-                # Check if initial bot reply contains a fatal Telegram/bot error
-                initial_reply_text = (bot_reply.text or "").strip()
-                if any(fatal_err.lower() in initial_reply_text.lower() for fatal_err in FATAL_ERRORS):
-                    await log_msg(
-                        f"  [⛔ FATAL ERROR DETECTED] Telegram/Bot returned invalid channel or target error: "
-                        f"'{initial_reply_text}'. Aborting all retries and moving to next task!\n"
-                    )
-                    return
+                    reply_text = (bot_reply.text or "").strip()
 
-                if bot_reply.buttons:
+                    # 1. Check if initial bot reply contains a fatal Telegram/bot error
+                    if any(fatal_err.lower() in reply_text.lower() for fatal_err in FATAL_ERRORS):
+                        await log_msg(
+                            f"  [⛔ FATAL ERROR DETECTED] Telegram/Bot returned invalid channel or target error: "
+                            f"'{reply_text}'. Aborting all retries and moving to next task!\n"
+                        )
+                        return
+
+                    # 2. Check if the bot is overloaded
+                    if any(overload_kw in reply_text.lower() for overload_kw in OVERLOAD_KEYWORDS) and not bot_reply.buttons:
+                        overload_attempts += 1
+                        await log_msg(
+                            f"  [⚠️ BOT OVERLOADED] Received busy message (Wait #{overload_attempts}):\n"
+                            f"      '{reply_text}'\n"
+                            f"      ⏳ Waiting 5 seconds before retrying link..."
+                        )
+                        await asyncio.sleep(5)
+                        check_cancellation()
+                        
+                        # Resend the link to trigger options again
+                        await conv.send_message(link_url)
+                        continue
+
+                    # If we got buttons or non-overload message, break out of overload loop
+                    break
+
+                if bot_reply and bot_reply.buttons:
                     button_info = f"  [🔘 BUTTONS DETECTED] Total rows: {len(bot_reply.buttons)}\n"
                     for row_idx, row in enumerate(bot_reply.buttons):
                         row_labels = [btn.text for btn in row]
@@ -222,7 +254,7 @@ async def process_video_conversion(link_url):
 
                 await log_msg("  [⏳ PROCESSING] Waiting for bot to download, process, and upload video...")
                 video_response = None
-                max_status_checks = 35
+                max_status_checks = 50
                 bot_failed = False
                 fatal_error_hit = False
                 
