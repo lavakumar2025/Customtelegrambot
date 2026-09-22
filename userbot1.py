@@ -198,15 +198,29 @@ async def process_video_conversion(link_url):
                         row_labels = [btn.text for btn in row]
                         button_info += f"      Row {row_idx + 1}: {row_labels}\n"
                     
-                    selected_button = bot_reply.buttons[0][1]
-                    button_info += f"  [👉 CLICKING BUTTON] Selecting Row 1, Col 2: '{selected_button.text}'..."
+                    # Search specifically for 'Get TG Message' or default to Row 1, Col 1
+                    target_row, target_col = 0, 0
+                    found_target = False
+
+                    for r_idx, row in enumerate(bot_reply.buttons):
+                        for c_idx, btn in enumerate(row):
+                            if "get tg message" in btn.text.lower():
+                                target_row, target_col = r_idx, c_idx
+                                found_target = True
+                                break
+                        if found_target:
+                            break
+
+                    selected_button = bot_reply.buttons[target_row][target_col]
+                    button_info += f"  [👉 CLICKING BUTTON] Selecting: '{selected_button.text}' (Row {target_row + 1}, Col {target_col + 1})..."
                     await log_msg(button_info)
                     
-                    await bot_reply.click(0, 1)
+                    # Click 'Get TG Message'
+                    await bot_reply.click(target_row, target_col)
                 else:
                     await log_msg("  [ℹ️ NO BUTTONS] Bot replied without inline buttons.")
 
-                await log_msg("  [⏳ PROCESSING] Waiting for bot to download and upload video...")
+                await log_msg("  [⏳ PROCESSING] Waiting for bot to download, process, and upload video...")
                 video_response = None
                 max_status_checks = 35
                 bot_failed = False
